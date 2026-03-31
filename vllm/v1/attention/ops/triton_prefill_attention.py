@@ -42,6 +42,7 @@ def _fwd_kernel(
     B_Start_Loc,
     B_Seqlen,
     Out,
+    Lse,
     stride_qbs,
     stride_qh,
     stride_kbs,
@@ -50,6 +51,8 @@ def _fwd_kernel(
     stride_vh,
     stride_obs,
     stride_oh,
+    lse_stride_h,
+    lse_stride_t,
     kv_group_num: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_DMODEL: tl.constexpr,
@@ -58,6 +61,7 @@ def _fwd_kernel(
     SLIDING_WINDOW_Q: tl.constexpr,
     SLIDING_WINDOW_K: tl.constexpr,
     Lk: tl.constexpr,
+    RETURN_LSE: tl.constexpr,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -175,6 +179,12 @@ def _fwd_kernel(
     tl.store(
         out_ptrs, acc, mask=(offs_m[:, None] < cur_batch_seq_len) & (mask_d[None, :])
     )
+    if RETURN_LSE:
+        # m_i is in log2 domain (exp2 was used); convert LSE to natural log:
+        # LSE_nat = log(l_i * exp2(m_i)) = log(l_i) + m_i * ln(2)
+        lse_val = tl.log(l_i) + m_i * 0.6931471805599453
+        lse_off = cur_head * lse_stride_h + (cur_batch_in_all_start_index + offs_m) * lse_stride_t
+        tl.store(Lse + lse_off, lse_val, mask=offs_m < cur_batch_seq_len)
 
 
 def get_block_size(
@@ -214,12 +224,14 @@ def context_attention_fwd(
     softmax_scale: float | None = None,
     sliding_window_q: int | None = None,
     sliding_window_k: int | None = None,
+    output_lse: torch.Tensor | None = None,
 ):
     """
     q, k, v: [b * s, head, head_dim]
     b_start_loc: [b]
     b_seq_len: [b]
     out: [b * s, head, head_dim]
+    output_lse: optional [num_heads, b * s] log-sum-exp output (natural log)
     """
     BLOCK = get_block_size(q.dtype, q.shape[-1], q.device)
 
@@ -238,6 +250,15 @@ def context_attention_fwd(
     sliding_window_q = sliding_window_q if sliding_window_q is not None else 0
     sliding_window_k = sliding_window_k if sliding_window_k is not None else 0
 
+    # Always allocate an LSE buffer so the kernel pointer is always valid;
+    # only write it when the caller requested it (RETURN_LSE=True).
+    lse_buf = (
+        output_lse
+        if output_lse is not None
+        else torch.empty(1, dtype=torch.float32, device=q.device)
+    )
+    return_lse = output_lse is not None
+
     _fwd_kernel[grid](
         q,
         k,
@@ -246,6 +267,7 @@ def context_attention_fwd(
         b_start_loc,
         b_seq_len,
         o,
+        lse_buf,
         q.stride(0),
         q.stride(1),
         k.stride(0),
@@ -254,6 +276,8 @@ def context_attention_fwd(
         v.stride(1),
         o.stride(0),
         o.stride(1),
+        lse_buf.stride(0) if return_lse else 0,
+        lse_buf.stride(1) if return_lse else 0,
         kv_group_num=kv_group_num,
         BLOCK_M=BLOCK,
         BLOCK_DMODEL=triton.next_power_of_2(Lk),
@@ -264,4 +288,5 @@ def context_attention_fwd(
         num_warps=num_warps,
         num_stages=1,
         Lk=Lk,
+        RETURN_LSE=return_lse,
     )

@@ -1305,6 +1305,160 @@ class TritonAttentionImpl(AttentionImpl):
         )
         return torch.equal(query_lens_cpu, attn_metadata.seq_lens_cpu)
 
+    def _can_use_turboquant_chunked_prefill_split(
+        self,
+        query: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+    ) -> bool:
+        """Return True for pure chunked-prefill batches with cached prefix.
+
+        When all sequences have previously-cached KV (prev_kv_len > 0) we can
+        split attention into:
+          1. TurboQuant decode over the cached prefix  (causal=False)
+          2. Dense FlashAttention over the live current-chunk K/V (causal=True)
+
+        This avoids running the expensive TurboQuant decode kernel for the
+        within-chunk self-attention where live K/V is available.  Sliding-window
+        and other exotic features are excluded because the cross-chunk masking
+        would require additional handling.
+        """
+        if (
+            not attn_metadata.causal
+            or attn_metadata.use_cascade
+            or self.logits_soft_cap != 0
+            or attn_metadata.mm_prefix_range is not None
+            or self.sinks is not None
+            or query.shape[-1] > TURBOQUANT_TRITON_PREFILL_MAX_HEAD_SIZE
+            or self.sliding_window != (-1, -1)
+        ):
+            return False
+
+        # Must be a chunked-prefill batch: query is shorter than full context.
+        if attn_metadata.max_query_len >= attn_metadata.max_seq_len:
+            return False
+
+        query_lens_cpu = (
+            attn_metadata.query_start_loc_cpu[1:] - attn_metadata.query_start_loc_cpu[:-1]
+        )
+        # All sequences must be in prefill mode (query_len > 0) and have a
+        # cached prefix (seq_len > query_len, i.e. prev_kv_len > 0).
+        if not torch.all(query_lens_cpu > 0).item():
+            return False
+        prev_kv_lens_cpu = attn_metadata.seq_lens_cpu - query_lens_cpu
+        return bool(torch.all(prev_kv_lens_cpu > 0).item())
+
+    def _forward_turboquant_chunked_prefill_split(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: TritonAttentionMetadata,
+    ) -> torch.Tensor:
+        """Split chunked-prefill attention: TurboQuant decode for cached prefix
+        + dense FlashAttention for within-chunk causal self-attention.
+
+        For each sequence the current forward pass has:
+          - prev_kv_len tokens of previously-quantized KV in the cache
+          - query_len  tokens of live (unquantized) K/V in key/value
+
+        We compute two partial attention outputs and merge them via LSE.
+        """
+        query_lens = (
+            attn_metadata.query_start_loc[1:] - attn_metadata.query_start_loc[:-1]
+        )
+        prev_kv_lens = attn_metadata.seq_lens - query_lens
+
+        # Build per-token sequence-id and per-token prev_kv_len tensors.
+        seq_ids = torch.repeat_interleave(
+            torch.arange(
+                attn_metadata.seq_lens.shape[0],
+                device=query.device,
+                dtype=torch.int32,
+            ),
+            query_lens,
+        )
+        token_prev_kv_lens = prev_kv_lens.index_select(
+            0, seq_ids.to(torch.int64)
+        ).to(torch.int32)
+        # For non-causal prefix attention the query_positions are unused.
+        token_query_positions = torch.zeros_like(seq_ids)
+
+        assert self.turboquant_bits is not None
+        self._validate_turboquant_device(query.device)
+        rotations, qjl_matrices, centroids, norm_lut, _ = self._get_turboquant_tables(
+            query.device
+        )
+        key_masks, value_masks = self._ensure_turboquant_masks(query.device)
+        kv_head_for_query_head, key_query_group_indices, value_query_group_indices = (
+            self._get_turboquant_query_group_indices(query.device)
+        )
+        value_mse_inverse_matrices, value_qjl_inverse_matrices = (
+            self._get_turboquant_decode_tables(query.device)
+        )
+
+        # --- Part 1: attend to cached prefix via TurboQuant decode ---------
+        prefix_output = torch.empty_like(output)
+        prefix_lse = torch.empty(
+            (query.shape[1], query.shape[0]),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        turboquant_decode_attention_fwd(
+            query=query,
+            key_cache=key_cache,
+            value_cache=value_cache,
+            block_table=attn_metadata.block_table,
+            query_start_loc=attn_metadata.query_start_loc,
+            seq_lens=prev_kv_lens,
+            key_group_indices=key_masks,
+            value_group_indices=value_masks,
+            key_rotations=rotations,
+            key_qjl_matrices=qjl_matrices,
+            value_rotations=rotations,
+            value_qjl_matrices=qjl_matrices,
+            centroids=centroids,
+            norm_lut=norm_lut,
+            softmax_scale=self.scale,
+            kv_cache_dtype=self.kv_cache_dtype,
+            token_seq_ids=seq_ids,
+            token_kv_lens=token_prev_kv_lens,
+            token_query_positions=token_query_positions,
+            kv_head_for_query_head=kv_head_for_query_head,
+            key_query_group_indices=key_query_group_indices,
+            value_query_group_indices=value_query_group_indices,
+            value_mse_inverse_matrices=value_mse_inverse_matrices,
+            value_qjl_inverse_matrices=value_qjl_inverse_matrices,
+            causal=False,
+            output_lse=prefix_lse,
+            out=prefix_output,
+        )
+
+        # --- Part 2: within-chunk causal self-attention (live K/V) ----------
+        chunk_output = torch.empty_like(output)
+        chunk_lse = torch.empty(
+            (query.shape[1], query.shape[0]),
+            dtype=torch.float32,
+            device=query.device,
+        )
+        context_attention_fwd(
+            q=query,
+            k=key,
+            v=value,
+            o=chunk_output,
+            b_start_loc=attn_metadata.query_start_loc,
+            b_seq_len=query_lens,
+            max_input_len=attn_metadata.max_query_len,
+            is_causal=True,
+            softmax_scale=self.scale,
+            output_lse=chunk_lse,
+        )
+
+        merge_attn_states(output, prefix_output, prefix_lse, chunk_output, chunk_lse)
+        return output
+
     def _forward_turboquant(
         self,
         query: torch.Tensor,
@@ -1345,6 +1499,21 @@ class TritonAttentionImpl(AttentionImpl):
                 attn_metadata=attn_metadata,
             )
             return output
+
+        # Chunked-prefill with cached prefix: split into TurboQuant decode for
+        # the prefix + dense FlashAttention for within-chunk self-attention.
+        # This avoids the expensive TurboQuant decode kernel for the live-KV
+        # portion of attention, giving a significant speedup on long documents.
+        if self._can_use_turboquant_chunked_prefill_split(query, attn_metadata):
+            return self._forward_turboquant_chunked_prefill_split(
+                query=query,
+                key=key,
+                value=value,
+                key_cache=key_cache,
+                value_cache=value_cache,
+                output=output,
+                attn_metadata=attn_metadata,
+            )
 
         assert self.turboquant_bits is not None
         self._validate_turboquant_device(query.device)
